@@ -4,11 +4,12 @@ import asyncio
 import os
 import socket
 import ssl as ssl_module
-from asyncio import sslproto, trsock
+from asyncio import sslproto, trsock, unix_events
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 from . import _zuv
+from ._process import NativeSubprocessTransport
 from ._server import Server
 from ._sockets import SocketOperations
 
@@ -552,16 +553,76 @@ class ConnectionOperations(SocketOperations):
         return transport
 
     async def subprocess_exec(self, *args: Any, **kwargs: Any) -> tuple[asyncio.SubprocessTransport, Any]:
-        raise NotImplementedError("zuv does not implement subprocesses yet")
+        return await asyncio.BaseEventLoop.subprocess_exec(self, *args, **kwargs)  # type: ignore[arg-type]
 
     async def subprocess_shell(self, *args: Any, **kwargs: Any) -> tuple[asyncio.SubprocessTransport, Any]:
-        raise NotImplementedError("zuv does not implement subprocesses yet")
+        return await asyncio.BaseEventLoop.subprocess_shell(self, *args, **kwargs)  # type: ignore[arg-type]
 
     async def connect_read_pipe(self, *args: Any, **kwargs: Any) -> tuple[asyncio.ReadTransport, Any]:
-        raise NotImplementedError("zuv does not implement pipe transports yet")
+        return await asyncio.BaseEventLoop.connect_read_pipe(self, *args, **kwargs)  # type: ignore[arg-type]
 
     async def connect_write_pipe(self, *args: Any, **kwargs: Any) -> tuple[asyncio.WriteTransport, Any]:
-        raise NotImplementedError("zuv does not implement pipe transports yet")
+        return await asyncio.BaseEventLoop.connect_write_pipe(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _make_read_pipe_transport(
+        self,
+        pipe: Any,
+        protocol: asyncio.BaseProtocol,
+        waiter: asyncio.Future[None] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> asyncio.ReadTransport:
+        return cast(
+            asyncio.ReadTransport,
+            unix_events._UnixReadPipeTransport(self, pipe, protocol, waiter, extra),  # type: ignore[attr-defined]
+        )
+
+    def _make_write_pipe_transport(
+        self,
+        pipe: Any,
+        protocol: asyncio.BaseProtocol,
+        waiter: asyncio.Future[None] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> asyncio.WriteTransport:
+        return cast(
+            asyncio.WriteTransport,
+            unix_events._UnixWritePipeTransport(self, pipe, protocol, waiter, extra),  # type: ignore[attr-defined]
+        )
+
+    async def _make_subprocess_transport(
+        self,
+        protocol: asyncio.SubprocessProtocol,
+        args: Any,
+        shell: bool,
+        stdin: Any,
+        stdout: Any,
+        stderr: Any,
+        bufsize: int,
+        extra: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> asyncio.SubprocessTransport:
+        waiter = self.create_future()
+        transport = NativeSubprocessTransport(
+            self,
+            protocol,
+            args,
+            shell,
+            stdin,
+            stdout,
+            stderr,
+            bufsize,
+            waiter=waiter,
+            extra=extra,
+            **kwargs,
+        )
+        try:
+            await waiter
+        except SystemExit, KeyboardInterrupt:  # pragma: no cover - process setup interruption
+            raise
+        except BaseException:  # pragma: no cover - CPython transport setup failure
+            transport.close()
+            await transport._wait()
+            raise
+        return cast(asyncio.SubprocessTransport, transport)
 
 
 def _check_ssl_args(ssl: _SSLArg, server_hostname: str | None, host: str | None) -> str | None:

@@ -108,3 +108,18 @@ class Loop:
         protocol: asyncio.BaseProtocol,
         extra: dict[str, Any],
     ) -> DatagramTransport: ...
+    def _spawn_process(
+        self,
+        callback: Callable[[int], object],
+        file: bytes,
+        argv: tuple[bytes, ...],
+        env: tuple[bytes, ...] | None,
+        cwd: bytes | None,
+        flags: int,
+        stdio: tuple[int, int, int],
+    ) -> object: ...
+
+PROCESS_DETACHED: int
+
+def _process_pid(handle: object) -> int: ...
+def _process_kill(handle: object, signal: int) -> None: ...

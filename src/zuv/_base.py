@@ -43,6 +43,11 @@ class LoopBase(_zuv.Loop, asyncio.AbstractEventLoop):  # type: ignore[misc]
         self._instrumentation = Instrumentation()
         self._setup_self_pipe()
 
+    @property
+    def _debug(self) -> bool:
+        """Compatibility view used by CPython's reusable transport helpers."""
+        return self.get_debug()
+
     def __del__(self, _warn: Callable[..., object] = warnings.warn) -> None:
         if not self.is_closed():
             try:
@@ -305,6 +310,21 @@ class LoopBase(_zuv.Loop, asyncio.AbstractEventLoop):  # type: ignore[misc]
                     self._dispatch_signal(signum)
         except BlockingIOError, InterruptedError:
             pass
+
+    # CPython's Unix pipe transports use the private spellings internally.
+    # They have the same contract as the public descriptor-watcher methods;
+    # keeping the aliases here lets those transports run on the libuv poller.
+    def _add_reader(self, fd: int, callback: Callable[..., object], *args: Any) -> None:
+        self.add_reader(fd, callback, *args)
+
+    def _remove_reader(self, fd: int) -> bool:
+        return self.remove_reader(fd)
+
+    def _add_writer(self, fd: int, callback: Callable[..., object], *args: Any) -> None:
+        self.add_writer(fd, callback, *args)
+
+    def _remove_writer(self, fd: int) -> bool:
+        return self.remove_writer(fd)
 
     def _dispatch_signal(self, signum: int) -> None:
         entry = self._signal_handlers.get(signum)

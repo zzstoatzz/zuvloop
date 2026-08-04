@@ -5,6 +5,7 @@ const uv = @import("uv.zig");
 const loop = @import("loop.zig");
 const datagram = @import("datagram.zig");
 const handle = @import("handle.zig");
+const process = @import("process.zig");
 
 fn libuvVersion(_: ?*py.Object, _: ?*py.Object) callconv(.c) ?*py.Object {
     return py.strZ(uv.uv_version_string());
@@ -12,6 +13,8 @@ fn libuvVersion(_: ?*py.Object, _: ?*py.Object) callconv(.c) ?*py.Object {
 
 var methods = [_]c.PyMethodDef{
     .{ .ml_name = "libuv_version", .ml_meth = @ptrCast(&libuvVersion), .ml_flags = c.METH_NOARGS, .ml_doc = "Return the linked libuv version." },
+    py.methodO("_process_pid", process.pid, "Return a native process id."),
+    py.method("_process_kill", process.kill, "Send a signal to a native process."),
     py.sentinel,
 };
 
@@ -20,6 +23,7 @@ fn exec(module: ?*py.Object) callconv(.c) c_int {
     handle.register(m) catch return -1;
     loop.register(m) catch return -1;
     datagram.register(m) catch return -1;
+    if (c.PyModule_AddIntConstant(m, "PROCESS_DETACHED", uv.ProcessFlags.detached) < 0) return -1;
     return 0;
 }
 

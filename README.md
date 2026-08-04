@@ -205,8 +205,7 @@ applies to any event loop, `zuv` or not.
 
 ## Not implemented yet
 
-`create_datagram_endpoint`, `subprocess_exec`, `subprocess_shell`, `connect_read_pipe`,
-`connect_write_pipe`, `sendfile` and `sock_sendfile` raise `NotImplementedError`.
+`sendfile` and `sock_sendfile` raise `NotImplementedError`.
 `get_extra_info("socket")` is not provided - libuv owns the descriptor, so handing out a Python
 socket object for it would risk a double close. `sockname`, `peername`, `family`, `type` and
 `proto` are available.
