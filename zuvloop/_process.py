@@ -4,6 +4,7 @@ import io
 import os
 import signal
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +15,12 @@ if TYPE_CHECKING:
 
 _DEVNULL = -3
 _NAMES = ("stdin", "stdout", "stderr")
+
+# glibc's posix_spawn is clone(CLONE_VM|CLONE_VFORK): no page-table copy, so its
+# cost does not grow with the parent's heap. libuv only takes that path on
+# macOS; on Linux uv_spawn forks, which costs milliseconds per spawn from a
+# large parent. Spawning here and watching a pidfd keeps libuv out of it.
+_PIDFD_SPAWN = sys.platform == "linux" and hasattr(os, "pidfd_open")
 
 
 class Popen:
@@ -57,7 +64,10 @@ class Popen:
         self.stdout: io.BufferedReader | None = None
         self.stderr: io.BufferedReader | None = None
         self.returncode: int | None = None
+        self.pid: int = -1
         self._on_exit = on_exit
+        self._loop = loop
+        self._pidfd = -1
 
         child_fds: list[int] = []
         try:
@@ -69,18 +79,22 @@ class Popen:
                     # is what closes it from here.
                     setattr(self, _NAMES[index], open(mine, "wb" if index == 0 else "rb", 0))
 
-            flags = _zuvloop.PROCESS_DETACHED if start_new_session else 0
-            self._handle = loop._spawn_process(
-                executable or args[0],
-                args,
-                None if env is None else [f"{k}={v}" for k, v in env.items()],
-                None if cwd is None else os.fspath(cwd),
-                child_fds,
-                flags,
-                0,
-                0,
-                self._exited,
-            )
+            self._handle = None
+            if _PIDFD_SPAWN and cwd is None:
+                self._spawn_pidfd(loop, args, executable, env, child_fds, start_new_session)
+            else:
+                flags = _zuvloop.PROCESS_DETACHED if start_new_session else 0
+                self._handle = loop._spawn_process(
+                    executable or args[0],
+                    args,
+                    None if env is None else [f"{k}={v}" for k, v in env.items()],
+                    None if cwd is None else os.fspath(cwd),
+                    child_fds,
+                    flags,
+                    0,
+                    0,
+                    self._exited,
+                )
         except BaseException:
             for opened in (self.stdin, self.stdout, self.stderr):
                 if opened is not None:
@@ -94,7 +108,39 @@ class Popen:
                 if fd >= 0:
                     os.close(fd)
 
-        self.pid: int = self._handle.get_pid()
+        if self._handle is not None:
+            self.pid = self._handle.get_pid()
+
+    def _spawn_pidfd(
+        self,
+        loop: ConnectionOperations,
+        args: list[str],
+        executable: str | None,
+        env: dict[str, str] | None,
+        child_fds: list[int],
+        start_new_session: bool,
+    ) -> None:
+        if sys.platform != "linux":  # pragma: no cover - guarded by _PIDFD_SPAWN
+            raise AssertionError("pidfd spawn is Linux-only")
+        actions = [(os.POSIX_SPAWN_DUP2, fd, i) for i, fd in enumerate(child_fds) if fd >= 0]
+        self.pid = os.posix_spawnp(
+            executable or args[0],
+            args,
+            os.environ if env is None else env,
+            file_actions=actions,
+            setsid=start_new_session,
+        )
+        self._pidfd = os.pidfd_open(self.pid)
+        loop.add_reader(self._pidfd, self._pidfd_ready)
+
+    def _pidfd_ready(self) -> None:
+        pid, status = os.waitpid(self.pid, os.WNOHANG)
+        if pid == 0:  # not our child's exit; keep watching
+            return
+        self._loop.remove_reader(self._pidfd)
+        os.close(self._pidfd)
+        self._pidfd = -1
+        self._exited(os.waitstatus_to_exitcode(status))
 
     def _exited(self, returncode: int) -> None:
         self.returncode = returncode
@@ -104,7 +150,15 @@ class Popen:
         return self.returncode
 
     def send_signal(self, signum: int) -> None:
-        self._handle.send_signal(signum)
+        if self._handle is not None:
+            self._handle.send_signal(signum)
+            return
+        if sys.platform != "linux":  # pragma: no cover - guarded by _PIDFD_SPAWN
+            raise AssertionError("pidfd spawn is Linux-only")
+        if self.returncode is not None or self._pidfd < 0:
+            # Signalling an exited child is a no-op, never a stray-pid signal.
+            return
+        signal.pidfd_send_signal(self._pidfd, signum)
 
     def kill(self) -> None:
         # `BaseSubprocessTransport.close()` reaches for this on a child that is
