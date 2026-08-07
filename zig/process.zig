@@ -305,6 +305,124 @@ pub fn spawnProcess(self_obj: *py.Object, args_in: []const ?*py.Object) py.Error
 }
 
 // ---------------------------------------------------------------------------
+// posix_spawn fast path
+//
+// glibc's posix_spawn is clone(CLONE_VM|CLONE_VFORK): no page-table copy, so
+// spawning stays flat as the parent's heap grows, where fork reaches
+// milliseconds per call. libuv compiles its own posix_spawn path only on
+// macOS, so this is the Linux counterpart; the child is then watched through
+// a pidfd in Python rather than a uv_process_t.
+
+const builtin = @import("builtin");
+
+/// Opaque and oversized: glibc's are 80 and 336 bytes, musl's smaller. Only
+/// libc functions ever look inside.
+const SpawnFileActions = extern struct { data: [128]u8 align(16) };
+const SpawnAttr = extern struct { data: [512]u8 align(16) };
+
+extern "c" fn posix_spawn_file_actions_init(actions: *SpawnFileActions) c_int;
+extern "c" fn posix_spawn_file_actions_destroy(actions: *SpawnFileActions) c_int;
+extern "c" fn posix_spawn_file_actions_adddup2(actions: *SpawnFileActions, fd: c_int, newfd: c_int) c_int;
+extern "c" fn posix_spawnattr_init(attr: *SpawnAttr) c_int;
+extern "c" fn posix_spawnattr_destroy(attr: *SpawnAttr) c_int;
+extern "c" fn posix_spawnattr_setflags(attr: *SpawnAttr, flags: c_short) c_int;
+extern "c" fn posix_spawnp(
+    pid: *c_int,
+    file: [*:0]const u8,
+    actions: ?*SpawnFileActions,
+    attr: ?*SpawnAttr,
+    argv: [*]const ?[*:0]const u8,
+    envp: [*]const ?[*:0]const u8,
+) c_int;
+
+const AddChdirFn = *const fn (actions: *SpawnFileActions, path: [*:0]const u8) callconv(.c) c_int;
+
+/// Linux value; the caller never reaches this function elsewhere.
+const POSIX_SPAWN_SETSID: c_short = 0x80;
+
+extern "c" fn strerror(errnum: c_int) [*:0]const u8;
+
+fn errErrno(err: c_int, what: [*:0]const u8) py.Error {
+    const args = c.Py_BuildValue("(iss)", err, strerror(err), what) orelse return py.Error.Python;
+    defer py.decref(args);
+    c.PyErr_SetObject(@ptrCast(c.PyExc_OSError), args);
+    return py.Error.Python;
+}
+
+/// `loop._spawn_posix(file, args, env, cwd, fd0, fd1, fd2, setsid)`
+///
+/// Spawns with posix_spawnp and returns the pid. `env` is always a full
+/// sequence here - the caller materializes the parent environment - and `cwd`
+/// needs `posix_spawn_file_actions_addchdir_np`, whose absence raises
+/// `NotImplementedError` so the caller can fall back to `uv_spawn`.
+pub fn spawnPosix(self_obj: *py.Object, args_in: []const ?*py.Object) py.Error!*py.Object {
+    try py.expectArgs(args_in, 8, "_spawn_posix");
+    _ = loopmod.asLoop(self_obj);
+
+    if (builtin.os.tag != .linux) {
+        c.PyErr_SetString(@ptrCast(c.PyExc_NotImplementedError), "_spawn_posix is Linux-only");
+        return py.Error.Python;
+    }
+
+    var spawn: SpawnArgs = .{};
+    defer spawn.deinit();
+
+    var needed = try reserve(args_in[1].?, "args");
+    needed += try reserve(args_in[2].?, "env");
+    needed += 4096; // file, cwd and their terminators
+    spawn.storage.ensureTotalCapacity(alloc, needed) catch return py.errNoMemory();
+
+    const file_at = try optionalString(&spawn, args_in[0]) orelse return py.errValue("file is required");
+    try appendAll(&spawn, &spawn.argv_at, args_in[1].?);
+    try appendAll(&spawn, &spawn.envp_at, args_in[2].?);
+    const cwd_at = try optionalString(&spawn, args_in[3]);
+
+    try spawn.resolve(&spawn.argv, spawn.argv_at.items);
+    try spawn.resolve(&spawn.envp, spawn.envp_at.items);
+
+    const addchdir: ?AddChdirFn = if (cwd_at != null)
+        @ptrCast(@alignCast(std.c.dlsym(null, "posix_spawn_file_actions_addchdir_np") orelse {
+            c.PyErr_SetString(
+                @ptrCast(c.PyExc_NotImplementedError),
+                "posix_spawn_file_actions_addchdir_np is unavailable",
+            );
+            return py.Error.Python;
+        }))
+    else
+        null;
+
+    var actions: SpawnFileActions = undefined;
+    if (posix_spawn_file_actions_init(&actions) != 0) return py.errNoMemory();
+    defer _ = posix_spawn_file_actions_destroy(&actions);
+    var attr: SpawnAttr = undefined;
+    if (posix_spawnattr_init(&attr) != 0) return py.errNoMemory();
+    defer _ = posix_spawnattr_destroy(&attr);
+
+    var fd_index: c_int = 0;
+    for (args_in[4..7]) |fd_obj| {
+        const fd = try py.asCInt(fd_obj.?);
+        if (fd >= 0) {
+            const err = posix_spawn_file_actions_adddup2(&actions, fd, fd_index);
+            if (err != 0) return errErrno(err, "posix_spawn_file_actions_adddup2");
+        }
+        fd_index += 1;
+    }
+    if (addchdir) |add| {
+        const err = add(&actions, spawn.at(cwd_at.?));
+        if (err != 0) return errErrno(err, "posix_spawn_file_actions_addchdir_np");
+    }
+    if (c.PyObject_IsTrue(args_in[7].?) > 0) {
+        const err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+        if (err != 0) return errErrno(err, "posix_spawnattr_setflags");
+    }
+
+    var pid: c_int = 0;
+    const err = posix_spawnp(&pid, spawn.at(file_at), &actions, &attr, spawn.argv.items.ptr, spawn.envp.items.ptr);
+    if (err != 0) return errErrno(err, spawn.at(file_at));
+    return py.int(@as(c.Py_ssize_t, pid)) orelse py.Error.Python;
+}
+
+// ---------------------------------------------------------------------------
 // type
 
 fn dealloc(obj: ?*py.Object) callconv(.c) void {

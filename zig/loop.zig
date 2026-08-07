@@ -981,6 +981,7 @@ var methods = [_]c.PyMethodDef{
     py.method("_make_transport", transportmod.makeTransport, "Wrap a connected descriptor in a stream transport."),
     py.method("_make_datagram_transport", datagrammod.makeDatagram, "Adopt a bound datagram socket."),
     py.method("_spawn_process", processmod.spawnProcess, "Spawn a child process."),
+    py.method("_spawn_posix", processmod.spawnPosix, "Spawn with posix_spawn, returning the pid."),
     py.methodO("_defer_close", deferClose, "Defer loop closure to the main interpreter thread."),
     py.methodNoArgs("_close", closeLoop, "Release the libuv loop."),
     py.sentinel,

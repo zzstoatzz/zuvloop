@@ -141,3 +141,14 @@ class Loop:
         gid: int,
         on_exit: Callable[[int], object] | None,
     ) -> Process: ...
+    def _spawn_posix(
+        self,
+        file: str,
+        args: Sequence[str],
+        env: Sequence[str],
+        cwd: str | None,
+        stdin: int,
+        stdout: int,
+        stderr: int,
+        setsid: bool,
+    ) -> int: ...

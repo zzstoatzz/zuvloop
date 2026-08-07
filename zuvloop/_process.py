@@ -80,21 +80,15 @@ class Popen:
                     setattr(self, _NAMES[index], open(mine, "wb" if index == 0 else "rb", 0))
 
             self._handle = None
-            if _PIDFD_SPAWN and cwd is None:
-                self._spawn_pidfd(loop, args, executable, env, child_fds, start_new_session)
+            if _PIDFD_SPAWN:
+                try:
+                    self._spawn_pidfd(loop, args, executable, env, cwd, child_fds, start_new_session)
+                except NotImplementedError:
+                    # A libc without posix_spawn_file_actions_addchdir_np; the
+                    # fork path can still honor cwd.
+                    self._handle = self._spawn_uv(loop, args, executable, env, cwd, child_fds, start_new_session)
             else:
-                flags = _zuvloop.PROCESS_DETACHED if start_new_session else 0
-                self._handle = loop._spawn_process(
-                    executable or args[0],
-                    args,
-                    None if env is None else [f"{k}={v}" for k, v in env.items()],
-                    None if cwd is None else os.fspath(cwd),
-                    child_fds,
-                    flags,
-                    0,
-                    0,
-                    self._exited,
-                )
+                self._handle = self._spawn_uv(loop, args, executable, env, cwd, child_fds, start_new_session)
         except BaseException:
             for opened in (self.stdin, self.stdout, self.stderr):
                 if opened is not None:
@@ -111,24 +105,53 @@ class Popen:
         if self._handle is not None:
             self.pid = self._handle.get_pid()
 
+    def _spawn_uv(
+        self,
+        loop: ConnectionOperations,
+        args: list[str],
+        executable: str | None,
+        env: dict[str, str] | None,
+        cwd: str | os.PathLike[str] | None,
+        child_fds: list[int],
+        start_new_session: bool,
+    ) -> Any:
+        flags = _zuvloop.PROCESS_DETACHED if start_new_session else 0
+        return loop._spawn_process(
+            executable or args[0],
+            args,
+            None if env is None else [f"{k}={v}" for k, v in env.items()],
+            None if cwd is None else os.fspath(cwd),
+            child_fds,
+            flags,
+            0,
+            0,
+            self._exited,
+        )
+
     def _spawn_pidfd(
         self,
         loop: ConnectionOperations,
         args: list[str],
         executable: str | None,
         env: dict[str, str] | None,
+        cwd: str | os.PathLike[str] | None,
         child_fds: list[int],
         start_new_session: bool,
     ) -> None:
         if sys.platform != "linux":  # pragma: no cover - guarded by _PIDFD_SPAWN
             raise AssertionError("pidfd spawn is Linux-only")
-        actions = [(os.POSIX_SPAWN_DUP2, fd, i) for i, fd in enumerate(child_fds) if fd >= 0]
-        self.pid = os.posix_spawnp(
+        # The environment is always materialized: _spawn_posix takes no
+        # "inherit" spelling, and building it here keeps that explicit.
+        environment = os.environ if env is None else env
+        self.pid = loop._spawn_posix(
             executable or args[0],
             args,
-            os.environ if env is None else env,
-            file_actions=actions,
-            setsid=start_new_session,
+            [f"{k}={v}" for k, v in environment.items()],
+            None if cwd is None else os.fspath(cwd),
+            child_fds[0],
+            child_fds[1],
+            child_fds[2],
+            start_new_session,
         )
         self._pidfd = os.pidfd_open(self.pid)
         loop.add_reader(self._pidfd, self._pidfd_ready)
